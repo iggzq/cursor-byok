@@ -321,17 +321,25 @@ impl ControlService {
                 (Some(start_ms), Some(end_ms)) => (start_ms, end_ms),
                 _ => (0, i64::MAX),
             };
-            let bucket_ms = match overview.token_usage_granularity {
+            // The history series mirrors `overview.token_usage_series` exactly, so
+            // both can be summed bucket by bucket in the charts. Long ranges widen
+            // day buckets, so take the step from the series itself whenever two
+            // buckets are present and fall back to the granularity otherwise.
+            let nominal_bucket_ms = match overview.token_usage_granularity {
                 crate::model::TokenUsageGranularity::Minute => 60_000,
                 crate::model::TokenUsageGranularity::Hour => 3_600_000,
                 crate::model::TokenUsageGranularity::Day => 86_400_000,
             };
-            // The history series mirrors `overview.token_usage_series` exactly, so
-            // both can be summed bucket by bucket in the charts.
-            let (series_start_ms, bucket_count) = match overview.token_usage_series.first() {
-                Some(first) => (first.bucket_start_ms, overview.token_usage_series.len()),
-                None => (start_ms, 0),
-            };
+            let (series_start_ms, bucket_count, bucket_ms) =
+                match overview.token_usage_series.as_slice() {
+                    [first, second, ..] => (
+                        first.bucket_start_ms,
+                        overview.token_usage_series.len(),
+                        second.bucket_start_ms - first.bucket_start_ms,
+                    ),
+                    [only] => (only.bucket_start_ms, 1, nominal_bucket_ms),
+                    [] => (start_ms, 0, nominal_bucket_ms),
+                };
             if sync.include_cursor_history {
                 overview.cursor_history = Some(
                     self.store

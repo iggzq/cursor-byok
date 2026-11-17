@@ -14,8 +14,16 @@ use crate::{
 use super::Store;
 
 const OVERVIEW_DAYS: u64 = 365;
-const MAX_RANGE_BUCKETS: i64 = 60;
-const MAX_EXPLICIT_BUCKETS: i64 = 1440;
+/// Bar budget for a range-derived series: one bar per day for a full year,
+/// plus the two partial days holding the range ends. A longer range is drawn
+/// with wider buckets instead of dropping its oldest bars, so the chart always
+/// covers the whole selected range.
+const MAX_RANGE_BARS: i64 = OVERVIEW_DAYS as i64 + 2;
+/// Upper bound for an explicitly requested `bucket_ms`. That size is honoured
+/// as-is, so a very long range keeps only its newest bars.
+const MAX_EXPLICIT_BARS: i64 = 1440;
+/// Ranges longer than this switch from hour bars to day bars.
+const HOUR_BUCKET_MAX_HOURS: i64 = 60;
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -245,59 +253,84 @@ impl Store {
     }
 }
 
+/// Chooses the bucket layout for a selected range.
+///
+/// The range itself is never shortened: when a range would need more bars than
+/// the budget allows, whole buckets are widened instead, so the first bar
+/// always covers the start of the range. An explicitly requested bucket size is
+/// honoured as-is, which can cap the covered span for very long ranges.
 fn token_usage_buckets(
     start_ms: Option<i64>,
     end_ms: Option<i64>,
     requested_bucket_ms: Option<i64>,
 ) -> (TokenUsageGranularity, i64, i64, i64) {
-    if let (Some(start_ms), Some(end_ms)) = (start_ms, end_ms) {
-        let duration_ms = end_ms.saturating_sub(start_ms).max(1);
-        let explicit_bucket_ms = requested_bucket_ms.filter(|bucket_ms| *bucket_ms >= MINUTE_MS);
-        let bucket_ms = explicit_bucket_ms.unwrap_or({
-            if duration_ms <= HOUR_MS {
-                MINUTE_MS
-            } else if duration_ms <= MAX_RANGE_BUCKETS * HOUR_MS {
-                HOUR_MS
-            } else {
-                DAY_MS
-            }
-        });
-        let granularity = if bucket_ms < HOUR_MS {
+    let (Some(start_ms), Some(end_ms)) = (start_ms, end_ms) else {
+        let today_start_ms = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .map(|value| value.and_utc().timestamp_millis())
+            .unwrap_or(0);
+        let series_start_ms = today_start_ms.saturating_sub(
+            i64::try_from(OVERVIEW_DAYS - 1)
+                .unwrap_or(0)
+                .saturating_mul(DAY_MS),
+        );
+        return (
+            TokenUsageGranularity::Day,
+            DAY_MS,
+            series_start_ms,
+            i64::try_from(OVERVIEW_DAYS).unwrap_or(0),
+        );
+    };
+
+    let duration_ms = end_ms.saturating_sub(start_ms).max(1);
+    let first_bar_ms = |bucket_ms: i64| start_ms.div_euclid(bucket_ms) * bucket_ms;
+    let last_bar_ms = |bucket_ms: i64| end_ms.saturating_sub(1).div_euclid(bucket_ms) * bucket_ms;
+    let bar_count = |bucket_ms: i64| {
+        (last_bar_ms(bucket_ms) - first_bar_ms(bucket_ms)).div_euclid(bucket_ms) + 1
+    };
+    let granularity_for = |bucket_ms: i64| {
+        if bucket_ms < HOUR_MS {
             TokenUsageGranularity::Minute
         } else if bucket_ms < DAY_MS {
             TokenUsageGranularity::Hour
         } else {
             TokenUsageGranularity::Day
-        };
-        let max_buckets = if explicit_bucket_ms.is_some() {
-            MAX_EXPLICIT_BUCKETS
-        } else {
-            MAX_RANGE_BUCKETS
-        };
-        let last_bucket_ms = end_ms.saturating_sub(1).div_euclid(bucket_ms) * bucket_ms;
-        let first_bucket_ms = start_ms.div_euclid(bucket_ms) * bucket_ms;
-        let bucket_count =
-            ((last_bucket_ms - first_bucket_ms).div_euclid(bucket_ms) + 1).clamp(1, max_buckets);
+        }
+    };
+
+    if let Some(bucket_ms) = requested_bucket_ms.filter(|bucket_ms| *bucket_ms >= MINUTE_MS) {
+        let bucket_count = bar_count(bucket_ms).clamp(1, MAX_EXPLICIT_BARS);
         let series_start_ms =
-            last_bucket_ms.saturating_sub((bucket_count - 1).saturating_mul(bucket_ms));
-        return (granularity, bucket_ms, series_start_ms, bucket_count);
+            last_bar_ms(bucket_ms).saturating_sub((bucket_count - 1).saturating_mul(bucket_ms));
+        return (
+            granularity_for(bucket_ms),
+            bucket_ms,
+            series_start_ms,
+            bucket_count,
+        );
     }
 
-    let today_start_ms = Utc::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .map(|value| value.and_utc().timestamp_millis())
-        .unwrap_or(0);
-    let series_start_ms = today_start_ms.saturating_sub(
-        i64::try_from(OVERVIEW_DAYS - 1)
-            .unwrap_or(0)
-            .saturating_mul(DAY_MS),
-    );
+    let base_bucket_ms = if duration_ms <= HOUR_MS {
+        MINUTE_MS
+    } else if duration_ms <= HOUR_BUCKET_MAX_HOURS * HOUR_MS {
+        HOUR_MS
+    } else {
+        DAY_MS
+    };
+    let base_bars = bar_count(base_bucket_ms);
+    let multiplier = if base_bars > MAX_RANGE_BARS {
+        (base_bars + MAX_RANGE_BARS - 1) / MAX_RANGE_BARS
+    } else {
+        1
+    };
+    let bucket_ms = base_bucket_ms.saturating_mul(multiplier);
+    let bucket_count = bar_count(bucket_ms);
     (
-        TokenUsageGranularity::Day,
-        DAY_MS,
-        series_start_ms,
-        i64::try_from(OVERVIEW_DAYS).unwrap_or(0),
+        granularity_for(bucket_ms),
+        bucket_ms,
+        first_bar_ms(bucket_ms),
+        bucket_count,
     )
 }
 
@@ -319,4 +352,65 @@ fn saturating_sum(values: &[i64]) -> i64 {
     values
         .iter()
         .fold(0_i64, |total, value| total.saturating_add(*value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INSTANT_MS: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn a_year_long_range_keeps_every_day_bar() {
+        let end_ms = INSTANT_MS + 300 * DAY_MS;
+        let (granularity, bucket_ms, series_start_ms, bucket_count) =
+            token_usage_buckets(Some(INSTANT_MS), Some(end_ms), None);
+        assert_eq!(granularity, TokenUsageGranularity::Day);
+        assert_eq!(bucket_ms, DAY_MS);
+        // The series starts on the first calendar day of the range instead of
+        // being trimmed to the newest 60 buckets.
+        assert_eq!(series_start_ms, INSTANT_MS.div_euclid(DAY_MS) * DAY_MS);
+        // 300 full days plus the two partial days holding the range ends.
+        assert_eq!(bucket_count, 301);
+        assert!(series_start_ms + bucket_count * DAY_MS >= end_ms);
+    }
+
+    #[test]
+    fn ranges_longer_than_a_year_widen_the_bars_instead_of_truncating() {
+        let end_ms = INSTANT_MS + 1095 * DAY_MS;
+        let (granularity, bucket_ms, series_start_ms, bucket_count) =
+            token_usage_buckets(Some(INSTANT_MS), Some(end_ms), None);
+        assert_eq!(granularity, TokenUsageGranularity::Day);
+        assert_eq!(bucket_ms, 3 * DAY_MS);
+        assert!(series_start_ms <= INSTANT_MS);
+        assert!(series_start_ms + bucket_count * bucket_ms >= end_ms);
+        assert!(bucket_count <= MAX_RANGE_BARS + 1);
+    }
+
+    #[test]
+    fn short_ranges_keep_finer_buckets() {
+        assert_eq!(
+            token_usage_buckets(Some(INSTANT_MS), Some(INSTANT_MS + HOUR_MS), None).1,
+            MINUTE_MS
+        );
+        assert_eq!(
+            token_usage_buckets(Some(INSTANT_MS), Some(INSTANT_MS + 2 * HOUR_MS), None).1,
+            HOUR_MS
+        );
+        assert_eq!(
+            token_usage_buckets(Some(INSTANT_MS), Some(INSTANT_MS + 61 * HOUR_MS), None).1,
+            DAY_MS
+        );
+    }
+
+    #[test]
+    fn an_explicit_bucket_size_stays_capped() {
+        let (_, bucket_ms, _, bucket_count) = token_usage_buckets(
+            Some(INSTANT_MS),
+            Some(INSTANT_MS + 10 * DAY_MS),
+            Some(MINUTE_MS),
+        );
+        assert_eq!(bucket_ms, MINUTE_MS);
+        assert_eq!(bucket_count, MAX_EXPLICIT_BARS);
+    }
 }

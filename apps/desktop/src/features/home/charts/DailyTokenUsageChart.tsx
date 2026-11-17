@@ -45,18 +45,30 @@ function pad(value: number) {
   return String(value).padStart(2, "0");
 }
 
-function formatAxisLabel(bucketStartMs: number, granularity: TokenUsageGranularity) {
+const DAY_MS = 24 * 60 * 60_000;
+
+// Long custom ranges are drawn with widened day buckets, so a bar can span
+// several days and must be labelled by date instead of weekday.
+function isWideDayBucket(stepMs: number) {
+  return stepMs > DAY_MS * 1.5;
+}
+
+function formatAxisLabel(bucketStartMs: number, granularity: TokenUsageGranularity, stepMs: number) {
   const value = new Date(bucketStartMs);
   if (granularity === "minute") return `${pad(value.getHours())}:${pad(value.getMinutes())}`;
   if (granularity === "hour") return `${pad(value.getHours())}:00`;
+  if (isWideDayBucket(stepMs)) return formatDay(value);
   const day = value.getUTCDay();
   if (day === 6) return t("周六");
   if (day === 0) return t("周日");
   return formatDay(value);
 }
 
-function formatTooltipTime(bucketStartMs: number, granularity: TokenUsageGranularity) {
+function formatTooltipTime(bucketStartMs: number, granularity: TokenUsageGranularity, stepMs: number) {
   const value = new Date(bucketStartMs);
+  if (granularity === "day" && isWideDayBucket(stepMs)) {
+    return `${formatDay(value)} – ${formatDay(new Date(bucketStartMs + stepMs - 1))}`;
+  }
   if (granularity === "day") return formatDay(value);
   const time = `${pad(value.getHours())}:${pad(value.getMinutes())}`;
   return `${value.getMonth() + 1}/${value.getDate()} ${time}`;
@@ -82,6 +94,10 @@ export function DailyTokenUsageChart({
     ? 0
     : nonZeroTotals.reduce((sum, total) => sum + total, 0) / nonZeroTotals.length;
 
+  const stepMs = data.length > 1
+    ? data[1].bucketStartMs - data[0].bucketStartMs
+    : granularity === "minute" ? 60_000 : granularity === "hour" ? 3_600_000 : DAY_MS;
+
   const option = useMemo<EChartsCoreOption>(() => ({
     animationDuration: 450,
     animationEasing: "cubicOut",
@@ -101,7 +117,7 @@ export function DailyTokenUsageChart({
         const first = (params as TooltipItem[])[0];
         const day = data[first.dataIndex];
         return [
-          formatTooltipTime(day.bucketStartMs, granularity),
+          formatTooltipTime(day.bucketStartMs, granularity, stepMs),
           `${t("总请求")}：${formatCompactInteger(totalTokens(day))}`,
           `${colorMark(seriesColors.input)}${t("输入（非缓存）")}：${formatCompactInteger(day.inputTokens)}`,
           `${colorMark(seriesColors.cacheRead)}${t("缓存输入")}：${formatCompactInteger(day.cacheReadTokens)}`,
@@ -118,7 +134,7 @@ export function DailyTokenUsageChart({
       axisLabel: {
         interval: "auto",
         hideOverlap: true,
-        formatter: (_value: string, index: number) => formatAxisLabel(data[index].bucketStartMs, granularity),
+        formatter: (_value: string, index: number) => formatAxisLabel(data[index].bucketStartMs, granularity, stepMs),
         color: "#8c8c8c",
         fontFamily: "HFKos",
         margin: 14,
@@ -193,7 +209,7 @@ export function DailyTokenUsageChart({
         ...seriesFocus,
       },
     ],
-  }), [averageLevel, axisMaximum, data, emptyBarHeight, granularity, hovered]);
+  }), [averageLevel, axisMaximum, data, emptyBarHeight, granularity, hovered, stepMs]);
 
   return <EChart
     option={option}
