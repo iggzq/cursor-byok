@@ -842,7 +842,7 @@ mod tests {
         assert_eq!(request.body, body);
         let chunks = store.llm_call_chunks("detailed-plugin").await.unwrap();
         let expected_response = "data: {\"type\":\"response.created\"}\n\ndata: [DONE]\n\n";
-        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks.len(), 1);
         assert_eq!(
             chunks
                 .iter()

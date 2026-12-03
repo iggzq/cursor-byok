@@ -155,8 +155,13 @@ pub async fn append(
         Some(Message::RunRequestLog(_))
         | Some(Message::ClientFirstCallTimings(_))
         | Some(Message::DeltaBaseSeed(_))
-        | Some(Message::ClientHeartbeat(_))
         | None => Ok(ai::BidiAppendResponse {}),
+        Some(Message::ClientHeartbeat(_)) => {
+            if let Some(handle) = registry.local(&request_id).await {
+                emit_server(&handle, &heartbeat_message());
+            }
+            Ok(ai::BidiAppendResponse {})
+        }
     }
 }
 
@@ -1276,6 +1281,59 @@ mod tests {
 
         cancellation.cancel();
         task.await.unwrap();
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn forwards_client_heartbeats_to_the_sse_stream() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let assets = PromptAssets::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("prompt/cursor")
+                .as_path(),
+        )
+        .unwrap();
+        let registry = TransportRegistry::new(
+            store,
+            Arc::new(PendingProvider),
+            PromptCompiler::new(assets),
+        );
+        let request_id = "client-heartbeat";
+        let handle = registry.get_or_create(request_id).await.unwrap();
+        let mut output = handle.subscribe();
+
+        append(
+            &registry,
+            &RunInferenceState::default(),
+            request_id.into(),
+            1,
+            ai::RunInferenceClientMessage {
+                message: Some(ai::run_inference_client_message::Message::ClientHeartbeat(
+                    ai::RunInferenceClientHeartbeat {},
+                )),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let heartbeat = tokio::time::timeout(std::time::Duration::from_secs(1), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, payload) = connect::decode_frames(&heartbeat).unwrap().pop().unwrap();
+        let message = ai::RunInferenceServerMessage::decode(payload).unwrap();
+        assert!(matches!(
+            message.message,
+            Some(ai::run_inference_server_message::Message::Heartbeat(_))
+        ));
+
         registry.shutdown().await;
     }
 

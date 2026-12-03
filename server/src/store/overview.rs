@@ -19,8 +19,8 @@ const OVERVIEW_DAYS: u64 = 365;
 /// with wider buckets instead of dropping its oldest bars, so the chart always
 /// covers the whole selected range.
 const MAX_RANGE_BARS: i64 = OVERVIEW_DAYS as i64 + 2;
-/// Upper bound for an explicitly requested `bucket_ms`. That size is honoured
-/// as-is, so a very long range keeps only its newest bars.
+/// Bar budget for an explicitly requested `bucket_ms`. If the requested width
+/// would exceed it, the width is widened instead of dropping the range start.
 const MAX_EXPLICIT_BARS: i64 = 1440;
 /// Ranges longer than this switch from hour bars to day bars.
 const HOUR_BUCKET_MAX_HOURS: i64 = 60;
@@ -258,7 +258,7 @@ impl Store {
 /// The range itself is never shortened: when a range would need more bars than
 /// the budget allows, whole buckets are widened instead, so the first bar
 /// always covers the start of the range. An explicitly requested bucket size is
-/// honoured as-is, which can cap the covered span for very long ranges.
+/// used when it fits the budget and widened in whole multiples when it does not.
 fn token_usage_buckets(
     start_ms: Option<i64>,
     end_ms: Option<i64>,
@@ -300,13 +300,18 @@ fn token_usage_buckets(
     };
 
     if let Some(bucket_ms) = requested_bucket_ms.filter(|bucket_ms| *bucket_ms >= MINUTE_MS) {
-        let bucket_count = bar_count(bucket_ms).clamp(1, MAX_EXPLICIT_BARS);
-        let series_start_ms =
-            last_bar_ms(bucket_ms).saturating_sub((bucket_count - 1).saturating_mul(bucket_ms));
+        let requested_bars = bar_count(bucket_ms);
+        let multiplier = if requested_bars > MAX_EXPLICIT_BARS {
+            (requested_bars + MAX_EXPLICIT_BARS - 1) / MAX_EXPLICIT_BARS
+        } else {
+            1
+        };
+        let bucket_ms = bucket_ms.saturating_mul(multiplier);
+        let bucket_count = bar_count(bucket_ms).max(1);
         return (
             granularity_for(bucket_ms),
             bucket_ms,
-            series_start_ms,
+            first_bar_ms(bucket_ms),
             bucket_count,
         );
     }
@@ -404,13 +409,36 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_bucket_size_stays_capped() {
-        let (_, bucket_ms, _, bucket_count) = token_usage_buckets(
+    fn an_explicit_bucket_size_is_widened_to_cover_a_long_range() {
+        let end_ms = INSTANT_MS + 10 * DAY_MS;
+        let (_, bucket_ms, series_start_ms, bucket_count) =
+            token_usage_buckets(Some(INSTANT_MS), Some(end_ms), Some(MINUTE_MS));
+        assert!(bucket_ms > MINUTE_MS);
+        assert!(series_start_ms <= INSTANT_MS);
+        assert!(series_start_ms + bucket_count * bucket_ms >= end_ms);
+        assert!(bucket_count <= MAX_EXPLICIT_BARS + 1);
+    }
+
+    #[test]
+    fn an_explicit_bucket_size_is_honoured_when_it_fits() {
+        let (_, bucket_ms, series_start_ms, bucket_count) = token_usage_buckets(
             Some(INSTANT_MS),
             Some(INSTANT_MS + 10 * DAY_MS),
-            Some(MINUTE_MS),
+            Some(DAY_MS),
         );
-        assert_eq!(bucket_ms, MINUTE_MS);
-        assert_eq!(bucket_count, MAX_EXPLICIT_BARS);
+        assert_eq!(bucket_ms, DAY_MS);
+        assert_eq!(series_start_ms, INSTANT_MS.div_euclid(DAY_MS) * DAY_MS);
+        assert_eq!(bucket_count, 11);
+    }
+
+    #[test]
+    fn a_three_year_range_with_explicit_day_buckets_keeps_its_start() {
+        let end_ms = INSTANT_MS + 1096 * DAY_MS;
+        let (_, bucket_ms, series_start_ms, bucket_count) =
+            token_usage_buckets(Some(INSTANT_MS), Some(end_ms), Some(DAY_MS));
+        assert_eq!(bucket_ms, DAY_MS);
+        assert!(series_start_ms <= INSTANT_MS);
+        assert!(series_start_ms + bucket_count * bucket_ms >= end_ms);
+        assert!(bucket_count > 1_000);
     }
 }

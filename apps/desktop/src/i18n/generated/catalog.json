@@ -348,12 +348,12 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 109,
+          "line": 144,
           "column": 47
         },
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 173,
+          "line": 208,
           "column": 15
         }
       ]
@@ -452,7 +452,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 42,
+          "line": 43,
           "column": 42
         }
       ]
@@ -1179,7 +1179,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 125,
+          "line": 126,
           "column": 105
         },
         {
@@ -1659,12 +1659,12 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 107,
+          "line": 142,
           "column": 50
         },
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 155,
+          "line": 190,
           "column": 15
         }
       ]
@@ -1916,12 +1916,12 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 106,
+          "line": 141,
           "column": 46
         },
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 146,
+          "line": 181,
           "column": 15
         }
       ]
@@ -2322,7 +2322,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 92,
+          "line": 93,
           "column": 9
         },
         {
@@ -2380,7 +2380,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 122,
+          "line": 123,
           "column": 70
         }
       ]
@@ -2728,12 +2728,12 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 108,
+          "line": 143,
           "column": 51
         },
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 164,
+          "line": 199,
           "column": 15
         }
       ]
@@ -2745,7 +2745,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 113,
+          "line": 114,
           "column": 56
         }
       ]
@@ -2826,7 +2826,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 126,
+          "line": 127,
           "column": 109
         }
       ]
@@ -2929,7 +2929,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 33,
+          "line": 36,
           "column": 36
         }
       ]
@@ -2996,7 +2996,7 @@
       "refs": [
         {
           "file": "features/home/HomePage.tsx",
-          "line": 213,
+          "line": 238,
           "column": 14
         }
       ]
@@ -3078,7 +3078,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 121,
+          "line": 122,
           "column": 21
         }
       ]
@@ -4223,7 +4223,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 121,
+          "line": 122,
           "column": 70
         }
       ]
@@ -4548,7 +4548,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 187,
+          "line": 222,
           "column": 24
         }
       ]
@@ -4829,12 +4829,12 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 94,
+          "line": 95,
           "column": 28
         },
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 94,
+          "line": 95,
           "column": 89
         },
         {
@@ -5128,6 +5128,18 @@
         }
       ]
     },
+    "b91379105f4f83e8": {
+      "source": "近1年",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
+          "line": 39,
+          "column": 29
+        }
+      ]
+    },
     "b9670c85a4ab939e": {
       "source": "路由",
       "kind": "text",
@@ -5322,7 +5334,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 76,
+          "line": 77,
           "column": 51
         }
       ]
@@ -5468,7 +5480,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 123,
+          "line": 124,
           "column": 77
         }
       ]
@@ -6017,7 +6029,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 105,
+          "line": 140,
           "column": 14
         }
       ]
@@ -6228,7 +6240,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 135,
+          "line": 170,
           "column": 15
         }
       ]
@@ -6557,7 +6569,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 54,
+          "line": 71,
           "column": 25
         }
       ]
@@ -6658,7 +6670,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 122,
+          "line": 123,
           "column": 21
         }
       ]
@@ -6725,7 +6737,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 41,
+          "line": 42,
           "column": 35
         }
       ]
@@ -6753,7 +6765,7 @@
       "refs": [
         {
           "file": "features/home/overview/OverviewTimeRangeFilter.tsx",
-          "line": 102,
+          "line": 103,
           "column": 19
         }
       ]
@@ -6807,7 +6819,7 @@
       "refs": [
         {
           "file": "features/home/charts/DailyTokenUsageChart.tsx",
-          "line": 53,
+          "line": 70,
           "column": 25
         }
       ]
@@ -7036,7 +7048,7 @@
       "refs": [
         {
           "file": "features/home/HomePage.tsx",
-          "line": 274,
+          "line": 299,
           "column": 25
         }
       ]

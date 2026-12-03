@@ -8,6 +8,10 @@ use crate::{
 
 use super::{now_ms, Store};
 
+const MAX_REQUEST_SNAPSHOT_BYTES: usize = 256 * 1024;
+const MAX_REQUEST_STRING_BYTES: usize = 4 * 1024;
+const MAX_RESPONSE_BYTES_PER_CALL: i64 = 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContextUsageAnchor {
     pub(crate) context_input_tokens: u64,
@@ -105,7 +109,12 @@ impl Store {
         body: &serde_json::Value,
         detailed: bool,
     ) -> Result<()> {
-        let body_json = serde_json::to_string(body)?;
+        let byte_count = serde_json::to_vec(body)?.len();
+        let body_json = if detailed {
+            bounded_request_body(body)?
+        } else {
+            String::new()
+        };
         let headers_json = detailed
             .then(|| serde_json::to_string(headers))
             .transpose()?;
@@ -116,13 +125,13 @@ impl Store {
                 .bind(call_id)
                 .bind(headers_json)
                 .bind(&body_json)
-                .bind(body_json.len() as i64)
+                .bind(byte_count as i64)
                 .bind(call_id)
                 .execute(&mut *transaction)
                 .await?;
         }
         sqlx::query("UPDATE llm_calls SET request_bytes = ? WHERE call_id = ?")
-            .bind(body_json.len() as i64)
+            .bind(byte_count as i64)
             .bind(call_id)
             .execute(&mut *transaction)
             .await?;
@@ -179,17 +188,34 @@ impl Store {
         let event_count = chunks.len() as i64;
         let _write = self.writes.lock().await;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if detailed {
+        let current_response_bytes: Option<i64> =
+            sqlx::query_scalar("SELECT response_bytes FROM llm_calls WHERE call_id = ?")
+                .bind(call_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if detailed && current_response_bytes.is_some() {
+            let remaining = MAX_RESPONSE_BYTES_PER_CALL
+                .saturating_sub(current_response_bytes.unwrap_or_default().max(0));
+            let mut data = Vec::with_capacity(byte_count.min(remaining.max(0)) as usize);
             for chunk in chunks {
-                let data = chunk.data.as_deref().ok_or_else(|| {
+                let payload = chunk.data.as_deref().ok_or_else(|| {
                     crate::Error::Store("detailed LLM chunk is missing payload data".into())
                 })?;
+                let room = usize::try_from(remaining.saturating_sub(data.len() as i64))
+                    .unwrap_or_default();
+                data.extend_from_slice(&payload[..payload.len().min(room)]);
+                if data.len() as i64 >= remaining {
+                    break;
+                }
+            }
+            if !data.is_empty() {
+                let first = &chunks[0];
                 sqlx::query("INSERT INTO llm_call_response_chunks(call_id, seq, received_offset_ms, data, byte_count) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
                     .bind(call_id)
-                    .bind(chunk.seq)
-                    .bind(chunk.elapsed_ms)
-                    .bind(data)
-                    .bind(chunk.byte_count as i64)
+                    .bind(first.seq)
+                    .bind(first.elapsed_ms)
+                    .bind(&data)
+                    .bind(data.len() as i64)
                     .bind(call_id)
                     .execute(&mut *transaction)
                     .await?;
@@ -355,6 +381,77 @@ impl Store {
     }
 }
 
+fn bounded_request_body(body: &serde_json::Value) -> Result<String> {
+    let original = serde_json::to_vec(body)?;
+    let mut compact = body.clone();
+    let elided = elide_large_strings(&mut compact, 0);
+    if elided {
+        if let Some(object) = compact.as_object_mut() {
+            object.insert("_truncated".into(), true.into());
+            object.insert("_original_bytes".into(), original.len().into());
+        }
+    }
+    let compact_json = serde_json::to_string(&compact)?;
+    if compact_json.len() <= MAX_REQUEST_SNAPSHOT_BYTES {
+        return Ok(compact_json);
+    }
+    let preview_bytes = original.len().min(16 * 1024);
+    let preview = String::from_utf8_lossy(&original[..preview_bytes]).into_owned();
+    let keys = body
+        .as_object()
+        .map(|object| object.keys().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let array_lengths = body
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(key, value)| {
+                    value
+                        .as_array()
+                        .map(|array| (key.clone(), serde_json::json!(array.len())))
+                })
+                .collect::<serde_json::Map<String, serde_json::Value>>()
+        })
+        .unwrap_or_default();
+    Ok(serde_json::to_string(&serde_json::json!({
+        "_truncated": true,
+        "_original_bytes": original.len(),
+        "_compacted_bytes": compact_json.len(),
+        "keys": keys,
+        "array_lengths": array_lengths,
+        "preview": preview,
+    }))?)
+}
+
+fn elide_large_strings(value: &mut serde_json::Value, depth: usize) -> bool {
+    if depth > 32 {
+        *value = serde_json::Value::String("<depth limit>".into());
+        return true;
+    }
+    match value {
+        serde_json::Value::String(text) if text.len() > MAX_REQUEST_STRING_BYTES => {
+            *text = format!("<omitted {} bytes>", text.len());
+            true
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= elide_large_strings(item, depth + 1);
+            }
+            changed
+        }
+        serde_json::Value::Object(object) => {
+            let mut changed = false;
+            for item in object.values_mut() {
+                changed |= elide_large_strings(item, depth + 1);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 fn as_i64(value: Option<u64>) -> Option<i64> {
     value.map(|value| value.min(i64::MAX as u64) as i64)
 }
@@ -414,6 +511,41 @@ fn summary_from_row(row: sqlx::sqlite::SqliteRow) -> Result<LlmCallSummary> {
 mod tests {
     use super::*;
     use crate::model::ProviderType;
+
+    async fn test_store() -> (tempfile::TempDir, Store) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        (directory, store)
+    }
+
+    async fn detailed_call(store: &Store, call_id: &str) {
+        store
+            .start_llm_call(&NewLlmCall {
+                call_id: call_id.into(),
+                run_id: "run".into(),
+                conversation_id: "conversation".into(),
+                provider_call_index: 0,
+                model_hash: "model".into(),
+                provider_type: ProviderType::OpenAiChat,
+                provider_url: "https://example.com".into(),
+                request_type: ProviderType::OpenAiChat,
+                request_url: "https://example.com/v1/chat/completions".into(),
+                model_id: "test-model".into(),
+                display_name: "Test Model".into(),
+                reasoning_effort: None,
+                fast: false,
+                message_count: 1,
+                tool_count: 0,
+                detailed: true,
+            })
+            .await
+            .unwrap();
+    }
 
     /// 插件模型不在 model_configs 中,调用记录必须照常落库并可按其稳定 ID 筛选。
     #[tokio::test]
@@ -518,5 +650,63 @@ mod tests {
             })
         );
         assert_eq!(store.latest_context_usage("other").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn detailed_requests_keep_only_a_bounded_snapshot() {
+        let (_directory, store) = test_store().await;
+        detailed_call(&store, "bounded-request").await;
+        let messages = (0..800)
+            .map(|index| {
+                serde_json::json!({
+                    "role": "user",
+                    "content": format!("{index}:{}", "x".repeat(4096)),
+                })
+            })
+            .collect::<Vec<_>>();
+        let body = serde_json::json!({
+            "model": "test-model",
+            "stream": true,
+            "messages": messages,
+        });
+        let original_bytes = serde_json::to_vec(&body).unwrap().len();
+
+        store
+            .record_llm_request("bounded-request", &serde_json::json!({}), &body, true)
+            .await
+            .unwrap();
+
+        let request = store
+            .llm_call_request("bounded-request")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.byte_count, original_bytes as i64);
+        assert_eq!(request.body["_truncated"], true);
+        assert!(serde_json::to_vec(&request.body).unwrap().len() < 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn detailed_response_chunks_are_coalesced_and_capped() {
+        let (_directory, store) = test_store().await;
+        detailed_call(&store, "coalesced-response").await;
+        let chunks = (0..4)
+            .map(|seq| {
+                BufferedLlmChunk::new(seq, seq * 10, if seq == 0 { b"aaaa" } else { b"bbbb" })
+            })
+            .collect::<Vec<_>>();
+
+        store
+            .record_llm_chunks("coalesced-response", &chunks, true)
+            .await
+            .unwrap();
+
+        let stored = store.llm_call_chunks("coalesced-response").await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].seq, 0);
+        assert_eq!(stored[0].data, "aaaabbbbbbbbbbbb");
+        let call = store.llm_call("coalesced-response").await.unwrap().unwrap();
+        assert_eq!(call.stream_event_count, 4);
+        assert_eq!(call.response_bytes, 16);
     }
 }

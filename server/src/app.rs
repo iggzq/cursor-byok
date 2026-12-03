@@ -148,6 +148,7 @@ impl App {
         tracing::info!(%address, "cursor server listening");
         self.start_overview_collection(shutdown.clone());
         self.start_local_agent_history(shutdown.clone());
+        self.start_storage_maintenance(shutdown.clone());
         let registry = self.registry;
         let harness = self.harness;
         let graceful = shutdown.clone();
@@ -197,6 +198,24 @@ impl App {
         let store = self.store.clone();
         tokio::spawn(async move {
             agent_history::run(store, shutdown).await;
+        });
+    }
+
+    /// Prunes expired detailed payloads in the background. Summaries, model
+    /// configuration, conversations, and the operational blob graph are kept.
+    fn start_storage_maintenance(&self, shutdown: CancellationToken) {
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            loop {
+                if let Err(error) = store.prune_detail_storage().await {
+                    tracing::warn!(%error, "failed to prune detailed storage");
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(6 * 60 * 60)) => {}
+                    () = shutdown.cancelled() => return,
+                }
+            }
         });
     }
 }

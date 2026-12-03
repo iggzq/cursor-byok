@@ -29,6 +29,19 @@ impl Store {
             .max_connections(8)
             .connect_with(options)
             .await?;
+        let user_table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&pool)
+            .await?;
+        if user_table_count == 0 && auto_vacuum == 0 {
+            sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
+                .execute(&pool)
+                .await?;
+        }
         migrations::run(&pool, &database_path).await?;
         Ok(Self {
             pool,

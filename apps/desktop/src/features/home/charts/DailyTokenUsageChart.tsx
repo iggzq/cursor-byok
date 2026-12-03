@@ -37,8 +37,9 @@ function colorMark(color: string): string {
   return `<span style="display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background-color:${color};vertical-align:middle"></span>`;
 }
 
-function formatDay(value: Date) {
-  return `${value.getUTCMonth() + 1}/${value.getUTCDate()}`;
+function formatDay(value: Date, includeYear = false) {
+  const monthDay = `${value.getUTCMonth() + 1}/${value.getUTCDate()}`;
+  return includeYear ? `${value.getUTCFullYear()}/${monthDay}` : monthDay;
 }
 
 function pad(value: number) {
@@ -53,25 +54,38 @@ function isWideDayBucket(stepMs: number) {
   return stepMs > DAY_MS * 1.5;
 }
 
-function formatAxisLabel(bucketStartMs: number, granularity: TokenUsageGranularity, stepMs: number) {
+function formatAxisLabel(
+  bucketStartMs: number,
+  granularity: TokenUsageGranularity,
+  stepMs: number,
+  includeYear: boolean,
+) {
   const value = new Date(bucketStartMs);
-  if (granularity === "minute") return `${pad(value.getHours())}:${pad(value.getMinutes())}`;
-  if (granularity === "hour") return `${pad(value.getHours())}:00`;
-  if (isWideDayBucket(stepMs)) return formatDay(value);
+  const time = `${pad(value.getHours())}:${pad(value.getMinutes())}`;
+  if (granularity === "minute") return includeYear ? `${value.getMonth() + 1}/${value.getDate()} ${time}` : time;
+  if (granularity === "hour") return includeYear ? `${value.getMonth() + 1}/${value.getDate()} ${pad(value.getHours())}:00` : `${pad(value.getHours())}:00`;
+  if (isWideDayBucket(stepMs)) return formatDay(value, includeYear);
+  if (includeYear) return formatDay(value, true);
   const day = value.getUTCDay();
   if (day === 6) return t("周六");
   if (day === 0) return t("周日");
   return formatDay(value);
 }
 
-function formatTooltipTime(bucketStartMs: number, granularity: TokenUsageGranularity, stepMs: number) {
+function formatTooltipTime(
+  bucketStartMs: number,
+  granularity: TokenUsageGranularity,
+  stepMs: number,
+  includeYear: boolean,
+) {
   const value = new Date(bucketStartMs);
   if (granularity === "day" && isWideDayBucket(stepMs)) {
-    return `${formatDay(value)} – ${formatDay(new Date(bucketStartMs + stepMs - 1))}`;
+    return `${formatDay(value, includeYear)} – ${formatDay(new Date(bucketStartMs + stepMs - 1), includeYear)}`;
   }
-  if (granularity === "day") return formatDay(value);
+  if (granularity === "day") return formatDay(value, includeYear);
   const time = `${pad(value.getHours())}:${pad(value.getMinutes())}`;
-  return `${value.getMonth() + 1}/${value.getDate()} ${time}`;
+  const date = `${value.getMonth() + 1}/${value.getDate()}`;
+  return includeYear ? `${value.getFullYear()}/${date} ${time}` : `${date} ${time}`;
 }
 
 function totalTokens(day: DailyTokenUsage) {
@@ -97,6 +111,11 @@ export function DailyTokenUsageChart({
   const stepMs = data.length > 1
     ? data[1].bucketStartMs - data[0].bucketStartMs
     : granularity === "minute" ? 60_000 : granularity === "hour" ? 3_600_000 : DAY_MS;
+  const firstYear = data.length > 0 ? new Date(data[0].bucketStartMs).getUTCFullYear() : null;
+  const lastYear = data.length > 0
+    ? new Date(data.at(-1)!.bucketStartMs + stepMs - 1).getUTCFullYear()
+    : null;
+  const includeYear = firstYear !== null && lastYear !== null && firstYear !== lastYear;
 
   const option = useMemo<EChartsCoreOption>(() => ({
     animationDuration: 450,
@@ -117,7 +136,7 @@ export function DailyTokenUsageChart({
         const first = (params as TooltipItem[])[0];
         const day = data[first.dataIndex];
         return [
-          formatTooltipTime(day.bucketStartMs, granularity, stepMs),
+          formatTooltipTime(day.bucketStartMs, granularity, stepMs, includeYear),
           `${t("总请求")}：${formatCompactInteger(totalTokens(day))}`,
           `${colorMark(seriesColors.input)}${t("输入（非缓存）")}：${formatCompactInteger(day.inputTokens)}`,
           `${colorMark(seriesColors.cacheRead)}${t("缓存输入")}：${formatCompactInteger(day.cacheReadTokens)}`,
@@ -134,7 +153,7 @@ export function DailyTokenUsageChart({
       axisLabel: {
         interval: "auto",
         hideOverlap: true,
-        formatter: (_value: string, index: number) => formatAxisLabel(data[index].bucketStartMs, granularity, stepMs),
+        formatter: (_value: string, index: number) => formatAxisLabel(data[index].bucketStartMs, granularity, stepMs, includeYear),
         color: "#8c8c8c",
         fontFamily: "HFKos",
         margin: 14,
@@ -209,7 +228,7 @@ export function DailyTokenUsageChart({
         ...seriesFocus,
       },
     ],
-  }), [averageLevel, axisMaximum, data, emptyBarHeight, granularity, hovered, stepMs]);
+  }), [averageLevel, axisMaximum, data, emptyBarHeight, granularity, hovered, includeYear, stepMs]);
 
   return <EChart
     option={option}

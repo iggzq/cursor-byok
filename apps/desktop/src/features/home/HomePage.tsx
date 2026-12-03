@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, pluginText, type Overview, type OverviewModelOption } from "../../shared/api";
 import { ContributionCalendarChart } from "./charts/ContributionCalendarChart";
 import { DailyTokenUsageChart } from "./charts/DailyTokenUsageChart";
@@ -17,6 +17,20 @@ type TimeRange = { startMs: number; endMs: number };
 
 const CALENDAR_DAYS = 365;
 const DAY_MS = 24 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const MINUTE_MS = 60_000;
+const MAX_OVERVIEW_BARS = CALENDAR_DAYS + 2;
+
+function overviewBucketMs({ startMs, endMs }: TimeRange) {
+  const durationMs = Math.max(1, endMs - startMs);
+  const baseBucketMs = durationMs <= HOUR_MS
+    ? MINUTE_MS
+    : durationMs <= 60 * HOUR_MS ? HOUR_MS : DAY_MS;
+  const barCount = (bucketMs: number) =>
+    Math.floor((endMs - 1) / bucketMs) - Math.floor(startMs / bucketMs) + 1;
+  const multiplier = Math.ceil(barCount(baseBucketMs) / MAX_OVERVIEW_BARS);
+  return baseBucketMs * Math.max(1, multiplier);
+}
 
 function contributionCalendarData(overview: Overview, endMs: number) {
   const tokensByDate = new Map<string, number>();
@@ -74,16 +88,17 @@ function presetRange(preset: Exclude<OverviewRangePreset, "custom">, now = new D
     start.setMonth(start.getMonth() - 1);
     return { startMs: start.getTime(), endMs };
   }
-  const duration = preset === "ten-minutes" ? 10 * 60_000
-    : preset === "hour" ? 60 * 60_000
-    : 7 * 24 * 60 * 60_000;
+  const duration = preset === "ten-minutes" ? 10 * MINUTE_MS
+    : preset === "hour" ? HOUR_MS
+    : preset === "week" ? 7 * DAY_MS
+    : CALENDAR_DAYS * DAY_MS;
   return { startMs: now.getTime() - duration, endMs };
 }
 
 export function HomePage() {
   const { overview, busy, models, plugins, overviewSync } = useAppStore();
   const { locale } = useI18n();
-  const [preset, setPreset] = useState<OverviewRangePreset>("month");
+  const [preset, setPreset] = useState<OverviewRangePreset>("year");
   const [quick, setQuick] = useState<QuickPreset | null>(null);
   const [customRange, setCustomRange] = useState<TimeRange | null>(null);
   const [customOpen, setCustomOpen] = useState(false);
@@ -95,7 +110,10 @@ export function HomePage() {
   const [rangeBusy, setRangeBusy] = useState(false);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [remoteModels, setRemoteModels] = useState<OverviewModelOption[]>([]);
-  const selectedRange = preset === "custom" ? customRange : presetRange(preset);
+  const selectedRange = useMemo(
+    () => preset === "custom" ? customRange : presetRange(preset),
+    [preset, customRange, refreshVersion],
+  );
   const remoteMode = overviewSync.mode === "remote";
 
   useEffect(() => {
@@ -124,6 +142,10 @@ export function HomePage() {
     void api.overview({
       ...selectedRange,
       modelHashes: appliedModels,
+      // The remote collector may predate the range-wide bucket sizing on this
+      // machine. An explicit width makes both old and new collectors span the
+      // complete selected interval without exceeding their response budget.
+      bucketMs: overviewBucketMs(selectedRange),
     }).then((next) => {
       if (active) setRangeOverview(next);
     }).finally(() => {
@@ -133,8 +155,11 @@ export function HomePage() {
   }, [preset, customRange, overview, refreshVersion, appliedModels, remoteMode]);
 
   const filteredOverview = rangeOverview ?? overview;
-  const dailyTokenUsage = mergeTokenUsageSeries(filteredOverview);
-  const contribution = contributionCalendarData(filteredOverview, selectedRange?.endMs ?? Date.now());
+  const dailyTokenUsage = useMemo(() => mergeTokenUsageSeries(filteredOverview), [filteredOverview]);
+  const contribution = useMemo(
+    () => contributionCalendarData(filteredOverview, selectedRange?.endMs ?? Date.now()),
+    [filteredOverview, selectedRange?.endMs],
+  );
   const metrics = {
     llmCalls: filteredOverview.metrics.llm_calls,
     successfulCalls: filteredOverview.metrics.successful_calls,
