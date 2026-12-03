@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { init, Rect, type ElementEvent } from "zrender";
+import { useKeepAliveContext } from "keepalive-for-react";
 import type { Locale } from "../../../i18n/runtime";
 import { useI18n } from "../../../i18n/store";
 import { useTooltip, type TooltipAnchor } from "../../../shared/ui/Tooltip";
@@ -95,22 +96,24 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
   const canvasRef = useRef<HTMLDivElement>(null);
   const layoutRef = useRef<ReturnType<typeof buildCalendarLayout>>(null);
   const scheduleDrawRef = useRef<() => void>(() => undefined);
+  const axisLabelsSignatureRef = useRef("");
   const { show: showTooltip, hide: hideTooltip } = useTooltip();
+  const { active } = useKeepAliveContext();
   const [axisLabels, setAxisLabels] = useState<AxisLabel[]>([]);
   const layout = useMemo(() => buildCalendarLayout(data, locale), [data, locale]);
   const tokenFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
   layoutRef.current = layout;
 
   useLayoutEffect(() => {
+    if (!active) return;
     const scroller = scrollerRef.current;
     const node = canvasRef.current;
     if (!scroller || !node) return;
 
     const chart = init(node, {
-      renderer: "canvas",
+      renderer: "svg",
       width: 1,
       height: 1,
-      useDirtyRect: true,
     });
 
     const handleMouseOver = (event: ElementEvent) => {
@@ -162,7 +165,11 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
         lastLabelEnd = left + CALENDAR_CONFIG.axisLabelWidth;
         return [{ ...tick, left }];
       });
-      setAxisLabels(nextAxisLabels);
+      const labelsSignature = nextAxisLabels.map((label) => `${label.key}:${label.left}`).join("|");
+      if (labelsSignature !== axisLabelsSignatureRef.current) {
+        axisLabelsSignatureRef.current = labelsSignature;
+        setAxisLabels(nextAxisLabels);
+      }
 
       if (availableWidth !== lastAvailableWidth || height !== lastCanvasHeight) {
         node.style.width = "100%";
@@ -239,8 +246,9 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
       window.cancelAnimationFrame(drawFrame);
       scheduleDrawRef.current = () => undefined;
       chart.dispose();
+      node.replaceChildren();
     };
-  }, [layout !== null]);
+  }, [active, layout !== null]);
 
   useLayoutEffect(() => {
     scheduleDrawRef.current();
