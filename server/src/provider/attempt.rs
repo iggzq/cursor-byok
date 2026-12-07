@@ -92,6 +92,13 @@ fn is_transient_maas_rejection(error: &Error) -> bool {
     let Error::Provider(message) = error else {
         return false;
     };
+    let lowered = message.to_ascii_lowercase();
+    let context_exhausted = lowered.contains("input tokens exceed")
+        || lowered.contains("prompt is too long")
+        || lowered.contains("context window exceeded")
+        || lowered.contains("model_context_window_exceeded")
+        || lowered.contains("context_length_exceeded")
+        || (lowered.contains("maximum context length") && lowered.contains("token"));
     let status = message
         .split_once(": ")
         .map_or(message.as_str(), |(head, _)| head)
@@ -103,6 +110,7 @@ fn is_transient_maas_rejection(error: &Error) -> bool {
         })
         .unwrap_or_default();
     status == "400"
+        && !context_exhausted
         && (message.contains("400001")
             || message.contains("rejected by an internal MaaS component"))
 }
@@ -147,7 +155,7 @@ mod tests {
     async fn non_success_status_is_one_failed_attempt() {
         let url =
             server(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\ndown").await;
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let error = send_once("test", || client.get(&url), &CancellationToken::new(), None)
             .await
             .unwrap_err();
@@ -176,7 +184,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let url = format!("http://{address}");
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let error = send_once("test", || client.get(&url), &CancellationToken::new(), None)
             .await
             .unwrap_err();
@@ -212,5 +220,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Provider(message) if message.contains("400")));
+    }
+
+    #[tokio::test]
+    async fn context_limit_rejection_is_not_retried() {
+        const CONTEXT_BODY: &[u8] = br#"{"error":{"message":"Input tokens exceed the model context limit 1048568. Please shorten the input.","type":"invalid_request_error","param":"","code":"400001"}}"#;
+        let url = server_responses(&[("400 Bad Request", CONTEXT_BODY)]).await;
+        let client = reqwest::Client::new();
+        let error = send_with_retry("test", || client.get(&url), &CancellationToken::new(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Provider(message) if message.contains("Input tokens exceed"))
+        );
     }
 }

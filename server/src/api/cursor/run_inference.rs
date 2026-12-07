@@ -1,5 +1,10 @@
 //! Implements Cursor's RunInference Bidi transport and provider streaming.
-use std::{collections::HashMap, convert::Infallible, sync::Arc};
+use std::{
+    collections::{hash_map::DefaultHasher, HashMap},
+    convert::Infallible,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 use async_stream::stream;
 use axum::{
@@ -44,6 +49,15 @@ struct InferenceRun {
     started: bool,
     model: Option<ai::InferenceRequestedModel>,
     invocations: HashMap<String, CancellationToken>,
+    compaction: Option<CachedCompaction>,
+}
+
+#[derive(Clone)]
+struct CachedCompaction {
+    prefix_len: usize,
+    prefix_hash: u64,
+    retained_context: Option<ProjectedMessage>,
+    summary: String,
 }
 
 impl RunInferenceState {
@@ -103,9 +117,26 @@ impl RunInferenceState {
         }
     }
 
-    async fn cancel_all(&self, request_id: &str) {
-        if let Some(run) = self.inner.lock().await.get_mut(request_id) {
-            for token in run.invocations.drain() {
+    async fn cached_compaction(&self, request_id: &str) -> Option<CachedCompaction> {
+        self.inner
+            .lock()
+            .await
+            .get(request_id)
+            .and_then(|run| run.compaction.clone())
+    }
+
+    async fn store_compaction(&self, request_id: &str, compaction: CachedCompaction) {
+        self.inner
+            .lock()
+            .await
+            .entry(request_id.into())
+            .or_default()
+            .compaction = Some(compaction);
+    }
+
+    async fn finish_run(&self, request_id: &str) {
+        if let Some(run) = self.inner.lock().await.remove(request_id) {
+            for token in run.invocations {
                 token.1.cancel();
             }
         }
@@ -135,7 +166,7 @@ pub async fn append(
             Ok(ai::BidiAppendResponse {})
         }
         Some(Message::FinishRun(_)) => {
-            state.cancel_all(&request_id).await;
+            state.finish_run(&request_id).await;
             if let Some(handle) = registry.local(&request_id).await {
                 finish_stream(&handle);
             }
@@ -320,11 +351,14 @@ async fn build_invocation(
         fallback_model,
     )
     .await?;
-    let model = model_spec(
+    let mut model = model_spec(
         requested_model.as_ref(),
         stream_request.model_id.as_deref(),
         fallback_model,
     )?;
+    if let Some(configured) = registry.store().model(&model.model_id).await? {
+        configured.configure(&mut model);
+    }
     let history = convert_messages(&stream_request.messages)?;
     let tools = convert_tools(&stream_request.tools);
     let conversation_id = stream_request
@@ -346,6 +380,253 @@ async fn build_invocation(
             history,
         },
     })
+}
+
+struct CompactionPlan {
+    compactable: Vec<ProjectedMessage>,
+    retained_context: Option<ProjectedMessage>,
+    tail: Vec<ProjectedMessage>,
+    prefix_len: usize,
+}
+
+fn compaction_plan(history: &[ProjectedMessage]) -> Option<CompactionPlan> {
+    let turn_start = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, message)| is_prompt_turn_boundary(message))
+        .map(|(index, _)| index)?;
+    let retained_context_index = history[..turn_start].iter().rposition(is_request_context);
+    let compactable = history[..turn_start]
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != retained_context_index)
+        .map(|(_, message)| message.clone())
+        .collect::<Vec<_>>();
+    if compactable.is_empty() {
+        return None;
+    }
+    Some(CompactionPlan {
+        compactable,
+        retained_context: retained_context_index.map(|index| history[index].clone()),
+        tail: history[turn_start..].to_vec(),
+        prefix_len: turn_start,
+    })
+}
+
+fn is_prompt_turn_boundary(message: &ProjectedMessage) -> bool {
+    message.role == Role::User
+        && matches!(message.content, ProjectedContent::Parts(_))
+        && !is_request_context(message)
+}
+
+fn is_request_context(message: &ProjectedMessage) -> bool {
+    message.message_id.starts_with("request-context:")
+}
+
+fn history_prefix_hash(history: &[ProjectedMessage]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(history)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+fn summary_message(summary: &str, suffix: u64) -> ProjectedMessage {
+    ProjectedMessage {
+        message_id: format!("runtime:summary:run-inference:{suffix}"),
+        role: Role::User,
+        content: ProjectedContent::Parts(vec![ContentPart::Text {
+            text: format!("<conversation_summary>\n{summary}\n</conversation_summary>"),
+        }]),
+    }
+}
+
+fn retained_context_in_tail(tail: &[ProjectedMessage]) -> Option<ProjectedMessage> {
+    tail.iter()
+        .rfind(|message| is_request_context(message))
+        .cloned()
+}
+
+fn without_request_context(messages: &[ProjectedMessage]) -> Vec<ProjectedMessage> {
+    messages
+        .iter()
+        .filter(|message| !is_request_context(message))
+        .cloned()
+        .collect()
+}
+
+fn compacted_history(
+    context: Option<ProjectedMessage>,
+    summary: &str,
+    suffix: u64,
+    tail: Vec<ProjectedMessage>,
+) -> Vec<ProjectedMessage> {
+    let tail = without_request_context(&tail);
+    let mut history = Vec::with_capacity(tail.len() + 2);
+    history.extend(context);
+    history.push(summary_message(summary, suffix));
+    history.extend(tail);
+    history
+}
+
+fn cached_history(
+    history: &[ProjectedMessage],
+    cached: &CachedCompaction,
+) -> Option<Vec<ProjectedMessage>> {
+    if history.len() < cached.prefix_len
+        || history_prefix_hash(&history[..cached.prefix_len]) != cached.prefix_hash
+    {
+        return None;
+    }
+    let tail = &history[cached.prefix_len..];
+    let context = retained_context_in_tail(tail).or_else(|| cached.retained_context.clone());
+    Some(compacted_history(
+        context,
+        &cached.summary,
+        cached.prefix_hash,
+        tail.to_vec(),
+    ))
+}
+
+fn request_estimate(request: &ModelRequest) -> u64 {
+    crate::model::estimate_context_tokens(&request.prompt, &request.history)
+}
+
+async fn compact_invocation(
+    registry: &TransportRegistry,
+    state: &RunInferenceState,
+    mut invocation: ModelInvocation,
+    force: bool,
+    cancellation: &CancellationToken,
+) -> Result<Option<ModelInvocation>> {
+    let request_id = invocation.run_id.clone();
+    let mut applied_cache = false;
+    if let Some(cached) = state.cached_compaction(&request_id).await {
+        if let Some(history) = cached_history(&invocation.request.history, &cached) {
+            invocation.request.history = history;
+            applied_cache = true;
+        }
+    }
+
+    let estimated = request_estimate(&invocation.request);
+    let Some(window) = invocation.request.model.context_window_tokens else {
+        if force {
+            return Err(Error::Protocol(
+                "provider rejected the context as over-limit, but the model has no context window configured"
+                    .into(),
+            ));
+        }
+        return Ok(applied_cache.then_some(invocation));
+    };
+    let budget = crate::run::compaction::context_budget(window);
+    let limit = crate::run::compaction::context_limit(window);
+    let already_compacted = applied_cache
+        || crate::run::compaction::has_compaction_summary(&invocation.request.history);
+    let should_compact = estimated > budget && (!already_compacted || estimated > limit);
+    if !should_compact && !force {
+        return Ok(applied_cache.then_some(invocation));
+    }
+
+    let Some(plan) = compaction_plan(&invocation.request.history) else {
+        if !force {
+            return Ok(applied_cache.then_some(invocation));
+        }
+        return Err(Error::Protocol(format!(
+            "context overflow: provider rejected estimated input {estimated} tokens, but there is no earlier turn to compact"
+        )));
+    };
+    tracing::info!(
+        call_id = %invocation.call_id,
+        estimated,
+        budget,
+        limit,
+        forced = force,
+        "RunInference automatic compaction started"
+    );
+    let prefix_hash = history_prefix_hash(&invocation.request.history[..plan.prefix_len]);
+    let summary_history = crate::run::compaction::compaction_history(
+        plan.compactable.clone(),
+        invocation.request.model.context_window_tokens,
+    );
+    let mut model = invocation.request.model.clone();
+    model.max_output_tokens = Some(crate::run::compaction::OUTPUT_TOKENS);
+    model.reasoning.enabled = false;
+    model.reasoning.effort = None;
+    let summary_invocation = ModelInvocation {
+        call_id: format!("{}:compaction:{prefix_hash:016x}", invocation.call_id),
+        run_id: invocation.run_id.clone(),
+        conversation_id: invocation.conversation_id.clone(),
+        provider_call_index: invocation.provider_call_index.saturating_add(1),
+        request: ModelRequest {
+            prompt: PromptSpec {
+                instructions: crate::run::compaction::INSTRUCTIONS.into(),
+                tools: Vec::new(),
+            },
+            model,
+            history: summary_history,
+        },
+    };
+
+    let provider = registry.conversations().dependencies().provider.clone();
+    let cycle_cancellation = cancellation.child_token();
+    let (silent_events, mut discarded_events) = tokio::sync::mpsc::channel(256);
+    let drain = tokio::spawn(async move { while discarded_events.recv().await.is_some() {} });
+    let result = crate::run::consume_model_cycle(
+        provider.stream(summary_invocation, cycle_cancellation),
+        &silent_events,
+        cancellation,
+    )
+    .await;
+    drop(silent_events);
+    let _ = drain.await;
+    if cancellation.is_cancelled() {
+        return Err(Error::Provider("run was cancelled".into()));
+    }
+    let summary = match result {
+        Ok(cycle) if cycle.calls.is_empty() && !cycle.text.trim().is_empty() => {
+            cycle.text.trim().to_string()
+        }
+        Ok(_) => crate::run::compaction::projected_fallback_summary(&plan.compactable),
+        Err(failure) => {
+            tracing::warn!(
+                error = ?failure.failure,
+                "RunInference automatic compaction failed; using fallback summary"
+            );
+            crate::run::compaction::projected_fallback_summary(&plan.compactable)
+        }
+    };
+    invocation.request.history = compacted_history(
+        plan.retained_context.clone(),
+        &summary,
+        prefix_hash,
+        plan.tail,
+    );
+    let compacted_estimate = request_estimate(&invocation.request);
+    if compacted_estimate > limit {
+        return Err(Error::Protocol(format!(
+            "context overflow after compaction: estimated input {compacted_estimate} tokens exceeds the final input limit {limit} tokens"
+        )));
+    }
+    tracing::info!(
+        call_id = %invocation.call_id,
+        compacted_estimate,
+        budget,
+        limit,
+        "RunInference automatic compaction completed"
+    );
+    state
+        .store_compaction(
+            &request_id,
+            CachedCompaction {
+                prefix_len: plan.prefix_len,
+                prefix_hash,
+                retained_context: plan.retained_context,
+                summary,
+            },
+        )
+        .await;
+    Ok(Some(invocation))
 }
 
 async fn resolve_requested_model(
@@ -723,36 +1004,42 @@ async fn run_invocation(
     handle: TransportHandle,
     state: RunInferenceState,
     invocation_id: String,
-    invocation: ModelInvocation,
+    mut invocation: ModelInvocation,
     cancellation: CancellationToken,
 ) {
     let mut tool_state = HashMap::<usize, ToolState>::new();
     let mut error = None;
-    {
-        let provider = registry.conversations().dependencies().provider.clone();
-        let stream = provider.stream(invocation, cancellation.clone());
+    emit_server(
+        &handle,
+        &invocation_response(
+            &invocation_id,
+            ai::InferenceStreamResponse {
+                response: Some(ai::inference_stream_response::Response::InvocationId(
+                    ai::InferenceInvocationIdInfo {
+                        invocation_id: invocation_id.clone(),
+                    },
+                )),
+            },
+        ),
+    );
+    let heartbeat = tokio::spawn(emit_heartbeats(handle.clone(), cancellation.clone()));
+    let provider = registry.conversations().dependencies().provider.clone();
+    let mut compacted = false;
+    match compact_invocation(&registry, &state, invocation.clone(), false, &cancellation).await {
+        Ok(Some(compacted_invocation)) => {
+            invocation = compacted_invocation;
+            compacted = true;
+        }
+        Ok(None) => {}
+        Err(compaction_error) => error = Some(compaction_error.to_string()),
+    }
+
+    while error.is_none() && !cancellation.is_cancelled() {
+        let stream = provider.stream(invocation.clone(), cancellation.clone());
         futures_util::pin_mut!(stream);
-        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        heartbeat.tick().await;
-        emit_server(
-            &handle,
-            &invocation_response(
-                &invocation_id,
-                ai::InferenceStreamResponse {
-                    response: Some(ai::inference_stream_response::Response::InvocationId(
-                        ai::InferenceInvocationIdInfo {
-                            invocation_id: invocation_id.clone(),
-                        },
-                    )),
-                },
-            ),
-        );
+        let mut cycle_error = None;
         loop {
             tokio::select! {
-                _ = heartbeat.tick() => {
-                    emit_server(&handle, &heartbeat_message());
-                }
                 _ = cancellation.cancelled() => break,
                 event = stream.next() => {
                     let Some(event) = event else {
@@ -760,19 +1047,59 @@ async fn run_invocation(
                     };
                     match event {
                         Ok(event) => {
-                            for message in response_messages(&invocation_id, &event, &mut tool_state) {
+                            for message in response_messages(
+                                &invocation_id,
+                                &event,
+                                &mut tool_state,
+                                invocation.request.model.context_window_tokens,
+                            ) {
                                 emit_server(&handle, &message);
                             }
                         }
                         Err(event_error) => {
-                            error = Some(event_error.to_string());
+                            cycle_error = Some(event_error);
                             break;
                         }
                     }
                 }
             }
         }
+        if cancellation.is_cancelled() {
+            break;
+        }
+        let Some(cycle_error) = cycle_error else {
+            break;
+        };
+        let message = cycle_error.to_string();
+        if !compacted && crate::run::compaction::is_context_overflow(&message) {
+            tracing::warn!(
+                call_id = %invocation.call_id,
+                "RunInference provider rejected the prompt as over-limit; compacting and retrying"
+            );
+            match compact_invocation(&registry, &state, invocation.clone(), true, &cancellation)
+                .await
+            {
+                Ok(Some(compacted_invocation)) => {
+                    invocation = compacted_invocation;
+                    // The failed attempt already owns a persisted LLM call under
+                    // the original id. Give the compacted retry a distinct id.
+                    invocation.call_id = format!("{}:retry-1", invocation.call_id);
+                    invocation.provider_call_index =
+                        invocation.provider_call_index.saturating_add(2);
+                    compacted = true;
+                    tool_state.clear();
+                    continue;
+                }
+                Ok(None) => {}
+                Err(compaction_error) => error = Some(compaction_error.to_string()),
+            }
+        }
+        if error.is_none() {
+            error = Some(message);
+        }
     }
+    heartbeat.abort();
+    let _ = heartbeat.await;
     let end = ai::RunInferenceInvocationEnd {
         invocation_id: invocation_id.clone(),
         error: error.map(|message| ai::RunInferenceInvocationError { code: 13, message }),
@@ -789,6 +1116,18 @@ async fn run_invocation(
     state
         .remove_invocation(handle.request_id(), &invocation_id)
         .await;
+}
+
+async fn emit_heartbeats(handle: TransportHandle, cancellation: CancellationToken) {
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            _ = cancellation.cancelled() => break,
+            _ = heartbeat.tick() => emit_server(&handle, &heartbeat_message()),
+        }
+    }
 }
 
 fn heartbeat_message() -> ai::RunInferenceServerMessage {
@@ -812,6 +1151,7 @@ fn response_messages(
     invocation_id: &str,
     event: &crate::provider::ModelEvent,
     tool_state: &mut HashMap<usize, ToolState>,
+    context_window_tokens: Option<u64>,
 ) -> Vec<ai::RunInferenceServerMessage> {
     use crate::provider::ModelEvent;
     let response =
@@ -902,9 +1242,10 @@ fn response_messages(
                 true,
             ))]
         }
-        ModelEvent::Usage(usage) => {
-            vec![response(usage_response(usage))]
-        }
+        ModelEvent::Usage(usage) => usage_responses(usage, context_window_tokens)
+            .into_iter()
+            .map(response)
+            .collect(),
         ModelEvent::TextStart => Vec::new(),
     }
 }
@@ -929,19 +1270,39 @@ fn tool_call_part(
     }
 }
 
-fn usage_response(usage: &Usage) -> ai::InferenceStreamResponse {
+fn usage_responses(
+    usage: &Usage,
+    context_window_tokens: Option<u64>,
+) -> [ai::InferenceStreamResponse; 2] {
     let count = |value: Option<u64>| value.unwrap_or_default().min(i32::MAX as u64) as i32;
-    ai::InferenceStreamResponse {
-        response: Some(ai::inference_stream_response::Response::ExtendedUsage(
-            ai::InferenceExtendedUsageInfo {
-                input_tokens: count(usage.input_tokens),
-                output_tokens: count(usage.output_tokens),
-                cache_read_tokens: count(usage.cache_read_tokens),
-                cache_write_tokens: count(usage.cache_write_tokens),
-                max_tokens: 0,
-            },
-        )),
-    }
+    let context_input_tokens = usage.context_input_tokens.or(usage.input_tokens);
+    let output_tokens = count(usage.output_tokens);
+    let prompt_tokens = count(context_input_tokens);
+    let total_tokens = count(usage.total_tokens).max(prompt_tokens.saturating_add(output_tokens));
+    [
+        ai::InferenceStreamResponse {
+            response: Some(ai::inference_stream_response::Response::Usage(
+                ai::InferenceUsageInfo {
+                    prompt_tokens,
+                    completion_tokens: output_tokens,
+                    total_tokens: Some(total_tokens),
+                },
+            )),
+        },
+        ai::InferenceStreamResponse {
+            response: Some(ai::inference_stream_response::Response::ExtendedUsage(
+                ai::InferenceExtendedUsageInfo {
+                    input_tokens: prompt_tokens,
+                    output_tokens,
+                    cache_read_tokens: count(usage.cache_read_tokens),
+                    cache_write_tokens: count(usage.cache_write_tokens),
+                    max_tokens: count(context_window_tokens),
+                    reasoning_tokens: usage.reasoning_tokens.map(|value| count(Some(value))),
+                    context_input_tokens: context_input_tokens.map(|value| count(Some(value))),
+                },
+            )),
+        },
+    ]
 }
 
 fn invocation_response(
@@ -1108,10 +1469,13 @@ mod tests {
     use crate::{
         cursor::prompting::{PromptAssets, PromptCompiler},
         model::{ModelConfigInput, ModelType, OPENAI_CHAT_ENDPOINT},
-        provider::{Provider, ProviderStream},
+        provider::{FinishReason, ModelEvent, Provider, ProviderStream},
         store::Store,
     };
-    use std::io::Write;
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     struct PendingProvider;
 
@@ -1122,6 +1486,84 @@ mod tests {
             _cancellation: CancellationToken,
         ) -> ProviderStream {
             Box::pin(futures_util::stream::pending())
+        }
+    }
+
+    struct SummaryProvider {
+        invocations: Arc<tokio::sync::Mutex<Vec<ModelInvocation>>>,
+    }
+
+    impl Provider for SummaryProvider {
+        fn stream(
+            &self,
+            invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            let invocations = self.invocations.clone();
+            Box::pin(async_stream::stream! {
+                invocations.lock().await.push(invocation);
+                yield Ok(ModelEvent::Start {
+                    model_call_id: "summary-call".into(),
+                });
+                yield Ok(ModelEvent::TextStart);
+                yield Ok(ModelEvent::TextDelta("durable summary".into()));
+                yield Ok(ModelEvent::TextEnd);
+                yield Ok(ModelEvent::Done(FinishReason::Stop));
+            })
+        }
+    }
+
+    struct OverflowThenSummaryProvider {
+        invocations: Arc<tokio::sync::Mutex<Vec<ModelInvocation>>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Provider for OverflowThenSummaryProvider {
+        fn stream(
+            &self,
+            invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            let invocations = self.invocations.clone();
+            let calls = self.calls.clone();
+            Box::pin(async_stream::stream! {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                invocations.lock().await.push(invocation);
+                match call {
+                    0 => yield Err(crate::Error::Provider(
+                        "OpenAI Responses 400 Bad Request: {\"error\":{\"message\":\
+                         \"Input tokens exceed the model context limit 1048568. Please shorten the input.\",\
+                         \"type\":\"invalid_request_error\",\"code\":\"400001\"}}"
+                            .into(),
+                    )),
+                    1 => {
+                        yield Ok(ModelEvent::Start {
+                            model_call_id: "summary-call".into(),
+                        });
+                        yield Ok(ModelEvent::TextStart);
+                        yield Ok(ModelEvent::TextDelta("durable summary".into()));
+                        yield Ok(ModelEvent::TextEnd);
+                        yield Ok(ModelEvent::Done(FinishReason::Stop));
+                    }
+                    _ => {
+                        yield Ok(ModelEvent::Start {
+                            model_call_id: "answer-call".into(),
+                        });
+                        yield Ok(ModelEvent::TextStart);
+                        yield Ok(ModelEvent::TextDelta("answer after compaction".into()));
+                        yield Ok(ModelEvent::TextEnd);
+                        yield Ok(ModelEvent::Done(FinishReason::Stop));
+                    }
+                }
+            })
+        }
+    }
+
+    fn text_message(id: &str, role: Role, text: &str) -> ProjectedMessage {
+        ProjectedMessage {
+            message_id: id.into(),
+            role,
+            content: ProjectedContent::Parts(vec![ContentPart::Text { text: text.into() }]),
         }
     }
 
@@ -1174,6 +1616,113 @@ mod tests {
                 .expect("resolved model");
 
         assert_eq!(resolved.model_id, configured.model_hash);
+    }
+
+    #[tokio::test]
+    async fn run_inference_inherits_the_configured_context_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let mut input = model_input();
+        input.context_window_tokens = Some(1_000_000);
+        let configured = store.create_model(&input).await.unwrap();
+        let assets = PromptAssets::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("prompt/cursor")
+                .as_path(),
+        )
+        .unwrap();
+        let registry = TransportRegistry::new(
+            store,
+            Arc::new(PendingProvider),
+            PromptCompiler::new(assets),
+        );
+        let request = ai::RunInferenceInvokeModel {
+            invocation_id: "invocation".into(),
+            request: Some(ai::InferenceStreamRequest {
+                messages: Vec::new(),
+                tools: Vec::new(),
+                model_id: Some(configured.model_hash.clone()),
+                requested_model: Some(ai::InferenceRequestedModel {
+                    model_id: "test-model".into(),
+                    ..Default::default()
+                }),
+                conversation_id: Some("conversation".into()),
+            }),
+            ..Default::default()
+        };
+
+        let invocation = build_invocation(&registry, "run", &request, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            invocation.request.model.context_window_tokens,
+            Some(1_000_000)
+        );
+        registry.shutdown().await;
+    }
+
+    #[test]
+    fn usage_reports_context_usage_and_window_to_cursor() {
+        let usage = Usage {
+            input_tokens: Some(355_861),
+            context_input_tokens: Some(355_861),
+            output_tokens: Some(125),
+            total_tokens: Some(355_986),
+            cache_read_tokens: Some(355_584),
+            cache_write_tokens: Some(0),
+            reasoning_tokens: Some(64),
+        };
+        let messages = response_messages(
+            "invocation",
+            &ModelEvent::Usage(usage),
+            &mut HashMap::new(),
+            Some(1_000_000),
+        );
+        assert_eq!(messages.len(), 2);
+
+        let usage_message = messages[0]
+            .message
+            .as_ref()
+            .and_then(|message| match message {
+                ai::run_inference_server_message::Message::InvocationResponse(response) => {
+                    response.response.as_ref()
+                }
+                _ => None,
+            })
+            .and_then(|response| match response.response.as_ref() {
+                Some(ai::inference_stream_response::Response::Usage(usage)) => Some(usage),
+                _ => None,
+            })
+            .expect("standard usage response");
+        assert_eq!(usage_message.prompt_tokens, 355_861);
+        assert_eq!(usage_message.completion_tokens, 125);
+        assert_eq!(usage_message.total_tokens, Some(355_986));
+
+        let extended_message = messages[1]
+            .message
+            .as_ref()
+            .and_then(|message| match message {
+                ai::run_inference_server_message::Message::InvocationResponse(response) => {
+                    response.response.as_ref()
+                }
+                _ => None,
+            })
+            .and_then(|response| match response.response.as_ref() {
+                Some(ai::inference_stream_response::Response::ExtendedUsage(usage)) => Some(usage),
+                _ => None,
+            })
+            .expect("extended usage response");
+        assert_eq!(extended_message.input_tokens, 355_861);
+        assert_eq!(extended_message.context_input_tokens, Some(355_861));
+        assert_eq!(extended_message.output_tokens, 125);
+        assert_eq!(extended_message.cache_read_tokens, 355_584);
+        assert_eq!(extended_message.reasoning_tokens, Some(64));
+        assert_eq!(extended_message.max_tokens, 1_000_000);
     }
 
     #[tokio::test]
@@ -1281,6 +1830,270 @@ mod tests {
 
         cancellation.cancel();
         task.await.unwrap();
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn run_inference_reuses_a_cached_compaction_above_the_trigger() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let assets = PromptAssets::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("prompt/cursor")
+                .as_path(),
+        )
+        .unwrap();
+        let invocations = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let registry = TransportRegistry::new(
+            store,
+            Arc::new(SummaryProvider {
+                invocations: invocations.clone(),
+            }),
+            PromptCompiler::new(assets),
+        );
+        let state = RunInferenceState::default();
+        let history = vec![text_message("current-user", Role::User, &"x".repeat(1_600))];
+        let cached = CachedCompaction {
+            prefix_len: 0,
+            prefix_hash: history_prefix_hash(&[]),
+            retained_context: None,
+            summary: "s".repeat(2_000),
+        };
+        let already_compacted = cached_history(&history, &cached).unwrap();
+        state.store_compaction("run", cached).await;
+
+        let mut model = ModelSpec::new("test-model");
+        model.context_window_tokens = Some(1_000);
+        let invocation = ModelInvocation {
+            call_id: "invocation".into(),
+            run_id: "run".into(),
+            conversation_id: "conversation".into(),
+            provider_call_index: 0,
+            request: ModelRequest {
+                prompt: PromptSpec {
+                    instructions: String::new(),
+                    tools: Vec::new(),
+                },
+                model,
+                history,
+            },
+        };
+        let estimated =
+            crate::model::estimate_context_tokens(&invocation.request.prompt, &already_compacted);
+        assert!(estimated > crate::run::compaction::context_budget(1_000));
+        assert!(estimated <= crate::run::compaction::context_limit(1_000));
+
+        let compacted = compact_invocation(
+            &registry,
+            &state,
+            invocation,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("cached compaction must be applied");
+        assert_eq!(compacted.request.history, already_compacted);
+        assert!(invocations.lock().await.is_empty());
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn run_inference_preflight_compaction_reuses_the_cached_summary() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let assets = PromptAssets::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("prompt/cursor")
+                .as_path(),
+        )
+        .unwrap();
+        let invocations = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let registry = TransportRegistry::new(
+            store,
+            Arc::new(SummaryProvider {
+                invocations: invocations.clone(),
+            }),
+            PromptCompiler::new(assets),
+        );
+        let state = RunInferenceState::default();
+        let history = vec![
+            text_message("old-user", Role::User, &"x".repeat(2_000)),
+            text_message("old-assistant", Role::Assistant, &"y".repeat(2_000)),
+            text_message("request-context:latest", Role::User, "current rules"),
+            text_message("current-user", Role::User, "finish the task"),
+            text_message("current-assistant", Role::Assistant, "working"),
+        ];
+        let mut model = ModelSpec::new("test-model");
+        model.context_window_tokens = Some(1_000);
+        let invocation = ModelInvocation {
+            call_id: "invocation".into(),
+            run_id: "run".into(),
+            conversation_id: "conversation".into(),
+            provider_call_index: 0,
+            request: ModelRequest {
+                prompt: PromptSpec {
+                    instructions: String::new(),
+                    tools: Vec::new(),
+                },
+                model,
+                history: history.clone(),
+            },
+        };
+
+        let compacted = compact_invocation(
+            &registry,
+            &state,
+            invocation,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("request must be compacted");
+        assert_eq!(
+            compacted.request.history[0].message_id,
+            "request-context:latest"
+        );
+        assert!(compacted.request.history[1]
+            .message_id
+            .starts_with("runtime:summary:run-inference:"));
+        assert_eq!(compacted.request.history.len(), 4);
+        let summarized = invocations.lock().await;
+        assert_eq!(summarized.len(), 1);
+        assert_eq!(
+            summarized[0].request.prompt.instructions,
+            crate::run::compaction::INSTRUCTIONS
+        );
+        assert!(summarized[0].request.prompt.tools.is_empty());
+        assert_eq!(
+            summarized[0].request.history.last().unwrap().role,
+            Role::User
+        );
+        drop(summarized);
+
+        let mut next_history = history;
+        next_history.push(text_message("new-tool", Role::Tool, "latest result"));
+        let invocation = ModelInvocation {
+            call_id: "next-invocation".into(),
+            run_id: "run".into(),
+            conversation_id: "conversation".into(),
+            provider_call_index: 0,
+            request: ModelRequest {
+                prompt: PromptSpec {
+                    instructions: String::new(),
+                    tools: Vec::new(),
+                },
+                model: compacted.request.model,
+                history: next_history,
+            },
+        };
+        let compacted_again = compact_invocation(
+            &registry,
+            &state,
+            invocation,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .expect("cached summary must be reused");
+        assert_eq!(invocations.lock().await.len(), 1);
+        assert_eq!(
+            compacted_again.request.history.last().unwrap().message_id,
+            "new-tool"
+        );
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn run_inference_compacts_after_the_new_provider_context_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        let assets = PromptAssets::load(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("prompt/cursor")
+                .as_path(),
+        )
+        .unwrap();
+        let invocations = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let provider = Arc::new(OverflowThenSummaryProvider {
+            invocations: invocations.clone(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let registry = TransportRegistry::new(store, provider, PromptCompiler::new(assets));
+        let handle = registry.get_or_create("overflow-run").await.unwrap();
+        let mut output = handle.subscribe();
+        let mut model = ModelSpec::new("test-model");
+        model.context_window_tokens = Some(1_000);
+        let invocation = ModelInvocation {
+            call_id: "invocation".into(),
+            run_id: "overflow-run".into(),
+            conversation_id: "conversation".into(),
+            provider_call_index: 0,
+            request: ModelRequest {
+                prompt: PromptSpec {
+                    instructions: String::new(),
+                    tools: Vec::new(),
+                },
+                model,
+                history: vec![
+                    text_message("old-user", Role::User, "old request"),
+                    text_message("old-assistant", Role::Assistant, "old answer"),
+                    text_message("request-context:latest", Role::User, "current rules"),
+                    text_message("current-user", Role::User, "continue"),
+                ],
+            },
+        };
+        let state = RunInferenceState::default();
+        let task = tokio::spawn(run_invocation(
+            registry.clone(),
+            handle,
+            state,
+            "invocation".into(),
+            invocation,
+            CancellationToken::new(),
+        ));
+
+        let end = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), output.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (_, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+            let message = ai::RunInferenceServerMessage::decode(payload).unwrap();
+            if let Some(ai::run_inference_server_message::Message::InvocationEnd(end)) =
+                message.message
+            {
+                break end;
+            }
+        };
+        assert!(end.error.is_none());
+        task.await.unwrap();
+        let invocations = invocations.lock().await;
+        assert_eq!(invocations.len(), 3);
+        assert_eq!(invocations[2].call_id, "invocation:retry-1");
+        assert!(invocations[1].request.prompt.tools.is_empty());
+        assert!(invocations[2].request.history.iter().any(|message| {
+            message
+                .message_id
+                .starts_with("runtime:summary:run-inference:")
+        }));
         registry.shutdown().await;
     }
 

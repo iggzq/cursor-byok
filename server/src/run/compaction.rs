@@ -22,12 +22,28 @@ const FALLBACK_CHARS: usize = 12_000;
 /// there was room. A proportional reserve absorbs that drift and scales with
 /// the model: a 200K window keeps 20K free and a 1M window keeps 100K.
 const CONTEXT_RESERVE_DIVISOR: u64 = 10;
-pub(super) const OUTPUT_TOKENS: u64 = 4_096;
-pub(super) const INSTRUCTIONS: &str = "Summarize the conversation for the next model turn. Preserve goals, constraints, decisions, files, commands, errors, results, and unfinished work. Do not call tools. Return only the concise durable summary.";
+/// Final safety margin after compaction: 20 = 5%.
+///
+/// The 90% budget is a proactive trigger, not the hard admission boundary.
+/// Once history has been compacted, requests may use the space between 90%
+/// and 95% while keeping room for provider-side counting drift and output.
+const CONTEXT_LIMIT_RESERVE_DIVISOR: u64 = 20;
+pub(crate) const OUTPUT_TOKENS: u64 = 4_096;
+pub(crate) const INSTRUCTIONS: &str = "Summarize the conversation for the next model turn. Preserve goals, constraints, decisions, files, commands, errors, results, and unfinished work. Do not call tools. Return only the concise durable summary.";
 
-/// Usable prompt budget: the window minus the proportional reserve.
-pub(super) fn context_budget(context_window: u64) -> u64 {
+/// Proactive compaction budget: the window minus the proportional reserve.
+pub(crate) fn context_budget(context_window: u64) -> u64 {
     context_window.saturating_sub(context_window / CONTEXT_RESERVE_DIVISOR)
+}
+
+/// Final prompt boundary after compaction.
+///
+/// The reserve above is a compaction trigger, not an admission limit. Once the
+/// history has already been compacted, rejecting a request just above 90%
+/// leaves too little room for the latest turn to grow. A smaller 5% reserve is
+/// still kept for generation and provider-side counting drift.
+pub(crate) fn context_limit(context_window: u64) -> u64 {
+    context_window.saturating_sub(context_window / CONTEXT_LIMIT_RESERVE_DIVISOR)
 }
 
 pub(super) fn input_budget(prepared: &PreparedRun) -> Option<u64> {
@@ -39,13 +55,20 @@ pub(super) fn input_budget(prepared: &PreparedRun) -> Option<u64> {
 /// Providers report this as a plain 400 with prose, so there is nothing
 /// structured to match on. Anthropic says "prompt is too long"; OpenAI-style
 /// gateways use `context_length_exceeded` or "maximum context length".
-pub(super) fn is_context_overflow(message: &str) -> bool {
+pub(crate) fn is_context_overflow(message: &str) -> bool {
     let lowered = message.to_ascii_lowercase();
     lowered.contains("prompt is too long")
         || lowered.contains("context window exceeded")
         || lowered.contains("model_context_window_exceeded")
         || lowered.contains("context_length_exceeded")
         || (lowered.contains("maximum context length") && lowered.contains("token"))
+        || (lowered.contains("input tokens exceed") && lowered.contains("context limit"))
+}
+
+pub(crate) fn has_compaction_summary(messages: &[ProjectedMessage]) -> bool {
+    messages
+        .iter()
+        .any(|message| message.message_id.starts_with("runtime:summary:"))
 }
 
 /// Builds the history for a compaction call.
@@ -66,7 +89,7 @@ pub(super) fn is_context_overflow(message: &str) -> bool {
 ///
 /// Trimming keeps the most recent turns and only ever cuts at a user-message
 /// boundary, so an assistant tool call is never separated from its results.
-pub(super) fn compaction_history(
+pub(crate) fn compaction_history(
     history: Vec<ProjectedMessage>,
     context_window: Option<u64>,
 ) -> Vec<ProjectedMessage> {
@@ -142,8 +165,15 @@ pub(super) fn compaction_estimate(
     anchor: Option<ContextUsageAnchor>,
 ) -> Option<u64> {
     let budget = input_budget(prepared)?;
+    let limit = prepared.model.context_window_tokens.map(context_limit)?;
     let estimated = estimated_tokens(prepared, projected_messages, anchor);
-    (estimated > budget).then_some(estimated)
+    if estimated <= budget {
+        return None;
+    }
+    if has_compaction_summary(projected_messages) && estimated <= limit {
+        return None;
+    }
+    Some(estimated)
 }
 
 #[cfg(test)]
@@ -160,14 +190,14 @@ pub(super) fn validate_compacted(
     projected_messages: &[ProjectedMessage],
 ) -> std::result::Result<u64, String> {
     let estimated = estimate_context_tokens(&prepared.prompt, projected_messages);
-    let Some(budget) = input_budget(prepared) else {
+    let Some(limit) = prepared.model.context_window_tokens.map(context_limit) else {
         return Ok(estimated);
     };
-    if estimated <= budget {
+    if estimated <= limit {
         return Ok(estimated);
     }
     Err(format!(
-        "context overflow after compaction: estimated input {estimated} tokens exceeds budget {budget} tokens"
+        "context overflow after compaction: estimated input {estimated} tokens exceeds the final input limit {limit} tokens"
     ))
 }
 
@@ -196,6 +226,15 @@ pub(super) fn partition(
 
 pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
     let serialized = serde_json::to_string(messages).unwrap_or_default();
+    recent_summary(&serialized)
+}
+
+pub(crate) fn projected_fallback_summary(messages: &[ProjectedMessage]) -> String {
+    let serialized = serde_json::to_string(messages).unwrap_or_default();
+    recent_summary(&serialized)
+}
+
+fn recent_summary(serialized: &str) -> String {
     let start = serialized
         .char_indices()
         .rev()
@@ -293,6 +332,15 @@ mod tests {
     }
 
     #[test]
+    fn the_final_limit_keeps_a_small_reserve_after_the_compaction_trigger() {
+        assert_eq!(context_limit(200_000), 190_000);
+        assert_eq!(context_limit(1_000_000), 950_000);
+        assert_eq!(context_limit(0), 0);
+        assert!(182_536 > context_budget(200_000));
+        assert!(182_536 <= context_limit(200_000));
+    }
+
+    #[test]
     fn provider_refusals_that_mean_the_prompt_did_not_fit_are_recognized() {
         assert!(is_context_overflow(
             "provider error: Anthropic 400 Bad Request: {\"type\":\"error\",\"error\":\
@@ -303,6 +351,10 @@ mod tests {
         assert!(is_context_overflow("context_length_exceeded"));
         assert!(is_context_overflow(
             "This model's maximum context length is 128000 tokens"
+        ));
+        assert!(is_context_overflow(
+            "OpenAI Responses 400 Bad Request: {\"error\":{\"message\":\
+             \"Input tokens exceed the model context limit 1048568. Please shorten the input.\"}}"
         ));
 
         // Unrelated failures must not trigger a compaction, which would
@@ -484,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn compacted_history_is_validated_against_the_same_budget() {
+    fn compacted_history_can_exceed_the_proactive_budget() {
         let messages = vec![CanonicalMessage::text(
             "user",
             Role::User,
@@ -493,16 +545,42 @@ mod tests {
         )];
         let projected = project_messages(&messages).unwrap();
         let estimated = estimate_context_tokens(&prepared(1).prompt, &projected);
-        let window = estimated.div_ceil(9) * 10;
-        assert!(context_budget(window) >= estimated);
-        assert!(context_budget(window - 10) < estimated);
+        let window = estimated.div_ceil(19) * 20;
+        assert!(context_budget(window) < estimated);
 
         assert_eq!(
             validate_compacted(&prepared(window), &projected),
             Ok(estimated)
         );
-        assert!(validate_compacted(&prepared(window - 10), &projected)
+        assert!(validate_compacted(&prepared(window - 20), &projected)
             .unwrap_err()
             .contains("context overflow after compaction"));
+    }
+
+    #[test]
+    fn a_compacted_history_above_the_trigger_does_not_compact_again() {
+        let summary = ProjectedMessage {
+            message_id: "runtime:summary:auto:test".into(),
+            role: Role::User,
+            content: ProjectedContent::Parts(vec![ContentPart::Text {
+                text: "s".repeat(14_000),
+            }]),
+        };
+        let projected = vec![summary];
+        let estimated = estimate_context_tokens(&prepared(1).prompt, &projected);
+        let window = estimated.div_ceil(19) * 20;
+        assert!(context_budget(window) < estimated);
+        assert!(estimated <= context_limit(window));
+        assert_eq!(
+            compaction_estimate(&prepared(window), &projected, None),
+            None
+        );
+
+        let mut ordinary = projected;
+        ordinary[0].message_id = "ordinary-user".into();
+        assert_eq!(
+            compaction_estimate(&prepared(window), &ordinary, None),
+            Some(estimated)
+        );
     }
 }

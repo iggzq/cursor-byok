@@ -775,6 +775,10 @@ pub mod aiserver {
             pub cache_write_tokens: i32,
             #[prost(int32, tag = "5")]
             pub max_tokens: i32,
+            #[prost(int32, optional, tag = "6")]
+            pub reasoning_tokens: Option<i32>,
+            #[prost(int32, optional, tag = "7")]
+            pub context_input_tokens: Option<i32>,
         }
 
         #[derive(Clone, PartialEq, ::prost::Message)]

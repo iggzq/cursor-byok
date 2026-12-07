@@ -1,7 +1,7 @@
 //! Exposes the provider-independent Agent Run loop.
 
 mod command;
-mod compaction;
+pub(crate) mod compaction;
 mod engine;
 mod event;
 mod handle;

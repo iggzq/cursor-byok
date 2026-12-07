@@ -227,7 +227,7 @@ const EFFORTS: [(&str, &str); 5] = [
     ("xhigh", "Extra High"),
     ("max", "Max"),
 ];
-const DEFAULT_CONTEXT: &str = "200k";
+const FALLBACK_CONTEXT: &str = "200k";
 
 fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> {
     let mut contexts = CONTEXTS
@@ -244,6 +244,18 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
         }
     }
     contexts
+}
+
+fn default_context(context_window_tokens: Option<u64>) -> String {
+    context_window_tokens
+        .and_then(|tokens| {
+            CONTEXTS
+                .into_iter()
+                .find(|(value, _)| parse_token_count(value) == Some(tokens))
+        })
+        .map(|(value, _)| value.to_owned())
+        .or_else(|| context_window_tokens.map(|tokens| tokens.to_string()))
+        .unwrap_or_else(|| FALLBACK_CONTEXT.to_owned())
 }
 
 pub async fn available_models(
@@ -452,12 +464,14 @@ fn unary_payload(body: &Bytes) -> Result<(bool, &[u8])> {
 
 fn available_model(model: &ModelConfig) -> AvailableModel {
     let contexts = context_options(model.context_window_tokens);
+    let default_context = default_context(model.context_window_tokens);
     let tooltip = model_tooltip(model);
     let variants = model_variants(
         &model.model_hash,
         &model.display_name,
         &tooltip,
         &contexts,
+        &default_context,
         true,
     );
     let legacy_slugs = variants
@@ -584,6 +598,7 @@ fn model_variants(
     display_name: &str,
     tooltip: &TooltipData,
     contexts: &[(String, String)],
+    default_context: &str,
     thinking: bool,
 ) -> Vec<ModelVariant> {
     // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast。
@@ -608,6 +623,7 @@ fn model_variants(
                     tooltip,
                     context,
                     context_name,
+                    default_context,
                     *effort,
                     fast,
                 ));
@@ -623,11 +639,12 @@ fn model_variant(
     tooltip: &TooltipData,
     context: &str,
     context_name: &str,
+    default_context: &str,
     effort: Option<(&str, &str)>,
     fast: bool,
 ) -> ModelVariant {
     let mut suffix = Vec::with_capacity(3);
-    if context != DEFAULT_CONTEXT {
+    if context != default_context {
         suffix.push(context_name);
     }
     if let Some((_, effort_name)) = effort {
@@ -645,7 +662,7 @@ fn model_variant(
         )
     };
     let is_default =
-        context == DEFAULT_CONTEXT && !fast && effort.is_none_or(|(effort, _)| effort == "high");
+        context == default_context && !fast && effort.is_none_or(|(effort, _)| effort == "high");
     let mut parameter_values = vec![ModelParameterValue {
         id: "context".into(),
         value: context.into(),
@@ -696,7 +713,15 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
     };
     // Effort 与上下文档位由宿主统一提供,与内置模型一致;插件不再声明这两项。
     let contexts = context_options(None);
-    let variants = model_variants(&model.id, &model.display_name, &tooltip, &contexts, true);
+    let default_context = default_context(None);
+    let variants = model_variants(
+        &model.id,
+        &model.display_name,
+        &tooltip,
+        &contexts,
+        &default_context,
+        true,
+    );
     let legacy_slugs = variants
         .iter()
         .filter_map(|variant| variant.legacy_slug.clone())
@@ -815,6 +840,36 @@ mod tests {
         assert_eq!(credentials.api_key, CLI_LOCAL_MODEL_API_KEY);
         assert_eq!(credentials.base_url, None);
         assert_ne!(credentials.api_key, "provider-secret");
+    }
+
+    #[test]
+    fn model_catalog_uses_the_configured_context_as_the_default() {
+        let mut model = model();
+        model.context_window_tokens = Some(1_000_000);
+        let available = available_model(&model);
+        let default = available
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_non_max_config == Some(true))
+            .expect("default variant");
+        assert!(default
+            .parameter_values
+            .iter()
+            .any(|parameter| parameter.id == "context" && parameter.value == "1m"));
+    }
+
+    #[test]
+    fn model_catalog_keeps_the_standard_context_without_model_config() {
+        let available = available_model(&model());
+        let default = available
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_non_max_config == Some(true))
+            .expect("default variant");
+        assert!(default
+            .parameter_values
+            .iter()
+            .any(|parameter| parameter.id == "context" && parameter.value == "200k"));
     }
 
     #[test]
