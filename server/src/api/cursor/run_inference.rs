@@ -22,6 +22,7 @@ use crate::{
     cursor::{
         protocol::{
             connect::{self, END_STREAM_FLAG},
+            json_value::{struct_to_json, value_to_json},
             proto::aiserver::v1 as ai,
         },
         transport::{TransportHandle, TransportParent, TransportRegistry},
@@ -903,11 +904,7 @@ fn image_content(image: &ai::InferenceImagePart) -> Result<Option<ContentPart>> 
 }
 
 fn tool_result(part: &ai::InferenceToolResultPart) -> Result<ToolResultContent> {
-    let value = part
-        .result
-        .as_ref()
-        .map(prost_value_to_json)
-        .unwrap_or_default();
+    let value = part.result.as_ref().map(value_to_json).unwrap_or_default();
     let content = match &value {
         serde_json::Value::String(text) => text.clone(),
         _ => value.to_string(),
@@ -938,34 +935,8 @@ fn tool_arguments(call: &ai::InferenceToolCall) -> serde_json::Value {
     }
     call.args
         .as_ref()
-        .map(prost_struct_to_json)
+        .map(struct_to_json)
         .unwrap_or_else(|| serde_json::json!({}))
-}
-
-fn prost_struct_to_json(value: &prost_types::Struct) -> serde_json::Value {
-    serde_json::Value::Object(
-        value
-            .fields
-            .iter()
-            .map(|(key, value)| (key.clone(), prost_value_to_json(value)))
-            .collect(),
-    )
-}
-
-fn prost_value_to_json(value: &prost_types::Value) -> serde_json::Value {
-    use prost_types::value::Kind;
-    match value.kind.as_ref() {
-        None | Some(Kind::NullValue(_)) => serde_json::Value::Null,
-        Some(Kind::NumberValue(value)) => serde_json::Number::from_f64(*value)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        Some(Kind::StringValue(value)) => serde_json::Value::String(value.clone()),
-        Some(Kind::BoolValue(value)) => serde_json::Value::Bool(*value),
-        Some(Kind::StructValue(value)) => prost_struct_to_json(value),
-        Some(Kind::ListValue(value)) => {
-            serde_json::Value::Array(value.values.iter().map(prost_value_to_json).collect())
-        }
-    }
 }
 
 fn convert_tools(tools: &[ai::InferenceAgentTool]) -> Vec<ToolDefinition> {
@@ -981,7 +952,7 @@ fn convert_tools(tools: &[ai::InferenceAgentTool]) -> Vec<ToolDefinition> {
 
 fn convert_tool_parameters(parameters: Option<&prost_types::Struct>) -> serde_json::Value {
     let parameters = parameters
-        .map(prost_struct_to_json)
+        .map(struct_to_json)
         .unwrap_or_else(|| serde_json::json!({"type": "object"}));
     unwrap_cursor_json_schema(parameters)
 }
@@ -1472,7 +1443,9 @@ mod tests {
         provider::{FinishReason, ModelEvent, Provider, ProviderStream},
         store::Store,
     };
+    use prost_types::{value::Kind, Struct, Value as ProstValue};
     use std::{
+        collections::BTreeMap,
         io::Write,
         sync::atomic::{AtomicUsize, Ordering},
     };
@@ -2221,6 +2194,48 @@ mod tests {
         });
 
         assert_eq!(unwrap_cursor_json_schema(schema.clone()), schema);
+    }
+
+    #[test]
+    fn cursor_tool_schema_numbers_remain_json_integers() {
+        let number = |value| ProstValue {
+            kind: Some(Kind::NumberValue(value)),
+        };
+        let schema = Struct {
+            fields: BTreeMap::from([
+                (
+                    "type".into(),
+                    ProstValue {
+                        kind: Some(Kind::StringValue("object".into())),
+                    },
+                ),
+                (
+                    "properties".into(),
+                    ProstValue {
+                        kind: Some(Kind::StructValue(Struct {
+                            fields: BTreeMap::from([(
+                                "todos".into(),
+                                ProstValue {
+                                    kind: Some(Kind::StructValue(Struct {
+                                        fields: BTreeMap::from([("minItems".into(), number(2.0))]),
+                                    })),
+                                },
+                            )]),
+                        })),
+                    },
+                ),
+            ]),
+        };
+        let tools = convert_tools(&[ai::InferenceAgentTool {
+            name: "TodoWrite".into(),
+            description: String::new(),
+            parameters: Some(schema),
+        }]);
+
+        assert_eq!(
+            tools[0].parameters.to_string(),
+            r#"{"properties":{"todos":{"minItems":2}},"type":"object"}"#
+        );
     }
 
     #[test]
